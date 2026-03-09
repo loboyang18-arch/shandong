@@ -1,0 +1,29 @@
+# 敏感：切勿提交
+cookie.txt
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+.venv/
+*.egg-info/
+.eggs/
+
+# 本地生成的数据与状态（体积大、可重新拉取）
+state/
+reports/
+data/
+raw_api/
+data_api/
+
+# 系统与编辑器
+.DS_Store
+.idea/
+*.swp
+*.swo

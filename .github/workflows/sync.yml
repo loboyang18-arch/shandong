@@ -1,0 +1,52 @@
+# 定时同步 PMOS 日报 + API 数据（需在仓库 Settings → Secrets 中配置 PMOS_COOKIE）
+name: PMOS Sync
+
+on:
+  schedule:
+    # 每天 UTC 2:00 ≈ 北京时间 10:00
+    - cron: "0 2 * * *"
+  workflow_dispatch: # 支持在 Actions 页手动触发
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cache state (断点续跑)
+        uses: actions/cache@v4
+        with:
+          path: state
+          key: pmos-state-v1
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Sync daily reports (incremental)
+        env:
+          PMOS_COOKIE: ${{ secrets.PMOS_COOKIE }}
+        run: |
+          python sdpx_sync.py sync || true
+
+      - name: Parse reports to CSV
+        run: python sdpx_sync.py parse || true
+
+      - name: Sync API (last 3 days)
+        env:
+          PMOS_COOKIE: ${{ secrets.PMOS_COOKIE }}
+        run: |
+          python sdpx_api_sync.py sync --days 3 || true
+
+      - name: Upload data artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pmos-data
+          path: |
+            data/
+            data_api/
+          if-no-files-found: ignore
