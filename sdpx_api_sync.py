@@ -195,7 +195,7 @@ def parse_market_price_generic(resp: Dict[str, Any], pdate: str, api_conf: Dict[
     metric = api_conf.get("metric", "rt_price")
     metric_cn = api_conf.get("metric_cn", "电价")
 
-    time_keys = ["dataTime", "time", "pointTime", "hhmm"]
+    time_keys = ["dataTime", "time", "pointTime", "hhmm", "sj"]
     value_keys = ["price", "clearingPrice", "tradePrice", "record", "value", "val"]
 
     rows = []

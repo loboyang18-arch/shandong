@@ -240,6 +240,19 @@ def dedup_index_records(index_path: Path) -> List[Dict[str, Any]]:
     return list(mp.values())
 
 
+def _index_sort_key(r: Dict[str, Any]) -> str:
+    """用于按日期倒序：report_date 优先，否则 validDate，缺的排最后。"""
+    return (r.get("report_date") or r.get("validDate") or "")[:10] or "0000-00-00"
+
+
+def write_index_sorted(index_path: Path, records: List[Dict[str, Any]]) -> None:
+    """将索引按 report_date 倒序重写（最新在前）。"""
+    sorted_records = sorted(records, key=_index_sort_key, reverse=True)
+    with open(index_path, "w", encoding="utf-8") as f:
+        for r in sorted_records:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+
 # =========================
 # 同步：全量/增量
 # =========================
@@ -376,6 +389,11 @@ def sync_reports(full: bool, page_size: int, sleep_sec: float, max_pages: Option
 
     idx_fp.close()
 
+    # 去重并按 report_date 倒序重写 index.jsonl（最新日报在前）
+    records = dedup_index_records(INDEX_PATH)
+    write_index_sorted(INDEX_PATH, records)
+    print(f"[SORT] index.jsonl 已按 report_date 倒序重写，共 {len(records)} 条")
+
     state["cursor"]["max_validDate"] = max_valid
     state["cursor"]["max_report_date"] = max_rdate
     state["last_run_ts"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
@@ -486,32 +504,40 @@ def parse_spot_prices_to_long(text: str, report_date: str) -> List[Dict[str, Any
         gen_pat = re.search(r"（一）.*?发电侧.*?(?:小时级电价|电价)(.*?)(?:（二）|\Z)", block, flags=re.S)
         if gen_pat:
             gb = gen_pat.group(1)
-            max_line = re.search(r"最高价\s+([-\d\.\s]+)", gb)
-            min_line = re.search(r"最低价\s+([-\d\.\s]+)", gb)
-            single_line = re.search(r"(?:电价)\s+([-\d\.\s]+)", gb)
+            # 可能被拆成多行/多段：用 findall 收集所有片段，再拼接
+            max_nums: List[float] = []
+            for m in re.findall(r"最高价\s+([-\d\.\s]+)", gb):
+                max_nums.extend([float(x) for x in re.findall(r"-?\d+(?:\.\d+)?", m)])
 
-            if max_line and min_line:
-                max_nums = re.findall(r"-?\d+(?:\.\d+)?", max_line.group(1))
-                min_nums = re.findall(r"-?\d+(?:\.\d+)?", min_line.group(1))
+            min_nums: List[float] = []
+            for m in re.findall(r"最低价\s+([-\d\.\s]+)", gb):
+                min_nums.extend([float(x) for x in re.findall(r"-?\d+(?:\.\d+)?", m)])
+
+            if max_nums and min_nums:
                 n = min(len(max_nums), len(min_nums), 24)
                 for h in range(1, n + 1):
-                    emit(stage_date, stage, "gen", h, "price_max", float(max_nums[h - 1]))
-                    emit(stage_date, stage, "gen", h, "price_min", float(min_nums[h - 1]))
-            elif single_line:
-                nums = re.findall(r"-?\d+(?:\.\d+)?", single_line.group(1))
-                n = min(len(nums), 24)
-                for h in range(1, n + 1):
-                    emit(stage_date, stage, "gen", h, "price", float(nums[h - 1]))
+                    emit(stage_date, stage, "gen", h, "price_max", max_nums[h - 1])
+                    emit(stage_date, stage, "gen", h, "price_min", min_nums[h - 1])
+            else:
+                # 兜底：只有一条“电价 ...”的情况，同样考虑多段
+                price_nums: List[float] = []
+                for m in re.findall(r"电价\s+([-\d\.\s]+)", gb):
+                    price_nums.extend([float(x) for x in re.findall(r"-?\d+(?:\.\d+)?", m)])
+                if price_nums:
+                    n = min(len(price_nums), 24)
+                    for h in range(1, n + 1):
+                        emit(stage_date, stage, "gen", h, "price", price_nums[h - 1])
 
         load_pat = re.search(r"（二）.*?用电侧.*?小时级电价(.*?)(?:图|\Z)", block, flags=re.S)
         if load_pat:
             lb = load_pat.group(1)
-            line = re.search(r"电价\s+([-\d\.\s]+)", lb)
-            if line:
-                nums = re.findall(r"-?\d+(?:\.\d+)?", line.group(1))
-                n = min(len(nums), 24)
+            price_nums: List[float] = []
+            for m in re.findall(r"电价\s+([-\d\.\s]+)", lb):
+                price_nums.extend([float(x) for x in re.findall(r"-?\d+(?:\.\d+)?", m)])
+            if price_nums:
+                n = min(len(price_nums), 24)
                 for h in range(1, n + 1):
-                    emit(stage_date, stage, "load", h, "price", float(nums[h - 1]))
+                    emit(stage_date, stage, "load", h, "price", price_nums[h - 1])
 
     if report_date == "UNKNOWN":
         return out
@@ -601,7 +627,7 @@ def parse_reports_to_long_tables(index_path: Path, data_dir: Path) -> None:
 
         report_date = infer_report_date_from_meta(meta, full_text)
 
-        # A) meta
+        # A) meta（本身就是“近似宽表”：每日报一行）
         meta_rows.append({
             "report_date": report_date,
             "title": meta.get("title"),
@@ -612,27 +638,57 @@ def parse_reports_to_long_tables(index_path: Path, data_dir: Path) -> None:
             "pdfPath": meta.get("pdfPath"),
         })
 
-        # B) 中长期表1
+        # B) 中长期表1 -> 长表行
         mtc_rows.extend(parse_table1_to_long(full_text, report_date))
 
-        # C) 现货小时电价（表2/3）
+        # C) 现货小时电价（表2/3）-> 长表行
         spot_rows.extend(parse_spot_prices_to_long(full_text, report_date))
 
-        # D) 峰值负荷预测（正文）
+        # D) 峰值负荷预测（正文）-> 长表行
         peak_rows.extend(parse_peak_to_long(full_text, report_date))
 
-    # 输出：按类别分别落盘（长表）
-    pd.DataFrame(meta_rows).to_csv(data_dir / "meta_reports.csv", index=False, encoding="utf-8-sig")
-    pd.DataFrame(mtc_rows).to_csv(data_dir / "mtc_trade_long.csv", index=False, encoding="utf-8-sig")
-    pd.DataFrame(spot_rows).to_csv(data_dir / "spot_prices_hourly_long.csv", index=False, encoding="utf-8-sig")
-    pd.DataFrame(peak_rows).to_csv(data_dir / "peak_daily_long.csv", index=False, encoding="utf-8-sig")
+    # ===== 输出：直接生成“宽表” =====
+    # meta：每日报一行，基本已是宽表
+    df_meta = pd.DataFrame(meta_rows)
+    df_meta.to_csv(data_dir / "meta_reports.csv", index=False, encoding="utf-8-sig")
 
-    print("[DONE] wrote:")
+    # 中长期：日报 + 对应自然日 一行；列 = 交易类型 + 指标
+    if mtc_rows:
+        df_mtc_long = pd.DataFrame(mtc_rows)
+        df_mtc_long["col"] = df_mtc_long["trade_type"] + "_" + df_mtc_long["metric"]
+        mtc_idx = ["report_date", "date"]
+        df_mtc_wide = df_mtc_long.pivot_table(
+            index=mtc_idx, columns="col", values="value", aggfunc="first"
+        ).reset_index()
+        df_mtc_wide.columns.name = None
+        df_mtc_wide.to_csv(data_dir / "mtc_trade_daily_wide.csv", index=False, encoding="utf-8-sig")
+
+    # 分时电价：每个 (report_date, date, stage, side, hour) 一行；列 = 各 metric
+    if spot_rows:
+        df_spot_long = pd.DataFrame(spot_rows)
+        spot_idx = ["report_date", "date", "stage", "side", "hour"]
+        df_spot_wide = df_spot_long.pivot_table(
+            index=spot_idx, columns="metric", values="value", aggfunc="first"
+        ).reset_index()
+        df_spot_wide.columns.name = None
+        df_spot_wide.to_csv(data_dir / "spot_prices_hourly_wide.csv", index=False, encoding="utf-8-sig")
+
+    # 峰值等：每个 report_date 一行；列 = 各 metric
+    if peak_rows:
+        df_peak_long = pd.DataFrame(peak_rows)
+        peak_idx = ["report_date"]
+        df_peak_wide = df_peak_long.pivot_table(
+            index=peak_idx, columns="metric", values="value", aggfunc="first"
+        ).reset_index()
+        df_peak_wide.columns.name = None
+        df_peak_wide.to_csv(data_dir / "peak_daily_wide.csv", index=False, encoding="utf-8-sig")
+
+    print("[DONE] wrote wide tables:")
     print(" -", data_dir / "meta_reports.csv")
-    print(" -", data_dir / "mtc_trade_long.csv")
-    print(" -", data_dir / "spot_prices_hourly_long.csv")
-    print(" -", data_dir / "peak_daily_long.csv")
-    print("[NOTE] 后续优化点：表1 支持 '-' 缺失对齐；RT 日期抓不到时可用 report_date-1 作为更合理兜底。")
+    print(" -", data_dir / "mtc_trade_daily_wide.csv")
+    print(" -", data_dir / "spot_prices_hourly_wide.csv")
+    print(" -", data_dir / "peak_daily_wide.csv")
+    print("[NOTE] 已改为直接输出宽表；原长表生成逻辑仅作为内部中间结构使用。")
 
 
 # =========================
@@ -648,7 +704,7 @@ def main():
     sp_sync.add_argument("--sleep", type=float, default=0.25, help="每份PDF下载间隔秒")
     sp_sync.add_argument("--max_pages", type=int, default=None, help="限制最多扫多少页（测试用）")
 
-    sub.add_parser("parse", help="解析 PDF 输出按类别的长表（data/*.csv）")
+    sub.add_parser("parse", help="解析 PDF 直接输出按类别的宽表（data/*.csv）")
 
     args = ap.parse_args()
 
